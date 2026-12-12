@@ -100,6 +100,7 @@ jobs:
     env:
       HOMEBREW_NO_REQUIRE_TAP_TRUST: "1"
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: macos-15-intel
@@ -142,6 +143,8 @@ jobs:
       - name: Install FFmpeg
         run: |
           if [[ "$(uname -m)" == x86_64 ]]; then
+            # sphn builds libopus from source on Intel with an old CMake minimum.
+            echo "CMAKE_POLICY_VERSION_MINIMUM=3.5" >> "$GITHUB_ENV"
             # Reuse only the relocatable FFmpeg binaries and libraries from our
             # verified Intel release. Avoid building the Homebrew graph on Intel.
             archive="$RUNNER_TEMP/intel-ffmpeg.tar.gz"
