@@ -9,3 +9,5 @@ openpyxl
 lxml
 demucs>=4.0,<5
 mlx-whisper==0.4.3; sys_platform == "darwin" and platform_machine == "arm64"
+# Intel macOS uses the older PyTorch wheels built against NumPy 1.x.
+numpy==1.26.4; sys_platform == "darwin" and platform_machine == "x86_64"

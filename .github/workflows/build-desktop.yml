@@ -141,7 +141,16 @@ jobs:
 
       - name: Install FFmpeg
         run: |
-          if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1 && ffmpeg -hide_banner -filters 2>/dev/null | grep ' ass ' >/dev/null; then
+          if [[ "$(uname -m)" == x86_64 ]]; then
+            # Reuse only the relocatable FFmpeg binaries and libraries from our
+            # verified Intel release. Avoid building the Homebrew graph on Intel.
+            archive="$RUNNER_TEMP/intel-ffmpeg.tar.gz"
+            curl --fail --location --retry 3 --output "$archive" \
+              https://github.com/Amadur92/karaoke-video-generator/releases/download/v0.5.24/KaraokeGenerator-macOS-Intel-x64-portable.tar.gz
+            echo "2372c37df5b0b3257da3eae98e5a1d6623113f4487dbb9703ce2dc7007cac042  $archive" | shasum -a 256 -c -
+            tar -xzf "$archive" -C "$RUNNER_TEMP" KaraokeGenerator-macos/bin
+            ffmpeg_dir="$RUNNER_TEMP/KaraokeGenerator-macos/bin"
+          elif command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1 && ffmpeg -hide_banner -filters 2>/dev/null | grep ' ass ' >/dev/null; then
             ffmpeg_dir="$(dirname "$(command -v ffmpeg)")"
           else
             brew install ffmpeg-full
@@ -159,6 +168,7 @@ jobs:
         run: |
           BOX="packaging/dist/KaraokeGenerator-macos"
           ./packaging/macos/smoke_sandbox.sh "$BOX" --check-only
+          "$BOX/worker/karaoke_worker" --cli --check-hardware --model small
           python3 scripts/render_smoke.py \
             --renderer "$BOX/worker/karaoke_render" \
             --ffmpeg "$BOX/bin/ffmpeg" \

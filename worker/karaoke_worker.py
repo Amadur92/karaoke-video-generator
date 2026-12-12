@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 import os
 import sys
+
+if __name__ == "__main__" and getattr(sys, "frozen", False):
+    # Let PyInstaller dispatch multiprocessing helpers before parsing our CLI.
+    import multiprocessing
+    multiprocessing.freeze_support()
+
 import json
 import re
 import uuid
