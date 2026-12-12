@@ -382,6 +382,20 @@ impl KaraokeApp {
                                 &mut self.verify_lrc_with_whisper,
                                 "Проверять LRC через Whisper",
                             );
+                            ui.add_enabled(
+                                self.plain_lines && self.verify_lrc_with_whisper,
+                                egui::Checkbox::new(
+                                    &mut self.sample_lrc,
+                                    "Быстрая проверка LRC по трём фрагментам",
+                                ),
+                            ).on_hover_text("Проверяем начало, середину и конец. Если метки расходятся, синхронизируем всю песню. При совпадении полной сверки текста не будет.");
+                            ui.add_enabled(
+                                !self.plain_lines || self.verify_lrc_with_whisper,
+                                egui::Checkbox::new(
+                                    &mut self.skip_acoustic_text_verification,
+                                    "Пропустить повторную сверку текста",
+                                ),
+                            ).on_hover_text("Whisper синхронизирует текст с музыкой один раз. В отчёте не будет оценки совпадения слов с вокалом.");
                             ui.checkbox(
                                 &mut self.separate_vocals_for_word_level,
                                 "Выделять вокал через Demucs",
@@ -454,13 +468,32 @@ impl KaraokeApp {
                 ui.end_row();
                 if include_model {
                     ui.label("Модель Whisper");
+                    let mut cpu = self.model.starts_with("cpu:");
+                    let mut size = self.model.strip_prefix("cpu:").unwrap_or(&self.model).to_owned();
                     egui::ComboBox::from_id_salt("model")
-                        .selected_text(&self.model)
+                        .selected_text(&size)
                         .show_ui(ui, |ui| {
                             for m in ["base", "small", "medium"] {
-                                ui.selectable_value(&mut self.model, m.into(), m);
+                                ui.selectable_value(&mut size, m.into(), m);
                             }
                         });
+                    ui.end_row();
+                    ui.label("Ускорение Whisper");
+                    let auto = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                        "Авто · MLX / CPU"
+                    } else if cfg!(target_os = "macos") {
+                        "Авто · CPU"
+                    } else {
+                        "Авто · CUDA / CPU"
+                    };
+                    egui::ComboBox::from_id_salt("whisper_device")
+                        .selected_text(if cpu { "Только CPU" } else { auto })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut cpu, false, auto);
+                            ui.selectable_value(&mut cpu, true, "Только CPU");
+                        })
+                        .response.on_hover_text("В режиме «Авто» программа проверяет доступность ускорителя. Если он недоступен, обработка продолжится на процессоре.");
+                    self.model = if cpu { format!("cpu:{size}") } else { size };
                     ui.end_row();
                     ui.label("Размер текста");
                     let mut percent = self.font_scale * 100.0;
@@ -1161,7 +1194,7 @@ impl KaraokeApp {
                 egui::vec2(status_width, 48.0),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    ui.add(
+                    let status_response = ui.add(
                         egui::Label::new(
                             RichText::new(if self.is_generating {
                                 &self.status_text
@@ -1178,10 +1211,21 @@ impl KaraokeApp {
                                 "Готово к генерации"
                             })
                             .size(12.0)
-                            .color(if ready { GREEN } else { MUTED }),
+                            .color(
+                                if self.generation_error.is_some() {
+                                    RED
+                                } else if ready {
+                                    GREEN
+                                } else {
+                                    MUTED
+                                },
+                            ),
                         )
                         .truncate(),
                     );
+                    if let Some(error) = &self.generation_error {
+                        status_response.on_hover_text(error);
+                    }
                     if self.is_generating {
                         ui.add(
                             egui::ProgressBar::new(self.progress)

@@ -11,9 +11,14 @@ import subprocess
 import traceback
 import shutil
 import tempfile
+import time
 
-from cache_identity import alignment_identity, atomic_write_json, file_sha256
+from cache_identity import (
+    alignment_cache_path, alignment_identity, atomic_write_json, file_sha256,
+    read_cached_alignment,
+)
 from render_output import finish_encoder
+from whisper_runtime import WhisperRuntime, select_device
 
 try:
     import certifi
@@ -99,15 +104,47 @@ def write_timings_and_report(job_id, lyrics_karaoke, timings_output=None, audio_
     )
     report_path = alignment_report_path_for_timings(final_dump_path)
     if jobs[job_id].get("cache_identity"):
+        runtime = loaded_models.get(jobs[job_id]["cache_identity"].get("model"))
+        if runtime is not None and source != "lrc":
+            report["whisper_device"] = runtime.device
         report["cache_identity"] = jobs[job_id]["cache_identity"]
         report["timings_sha256"] = file_sha256(final_dump_path)
     atomic_write_json(report_path, report)
 
+    cache_dir = os.environ.get("KARAOKE_ALIGNMENT_CACHE")
+    verification_failed = isinstance(text_match, dict) and text_match.get("error")
+    if cache_dir and report.get("cache_identity") and lyrics_karaoke and not verification_failed:
+        try:
+            path = alignment_cache_path(cache_dir, report["cache_identity"])
+            atomic_write_json(path, {"timings": lyrics_karaoke, "report": report})
+        except OSError as exc:
+            print(f"[Cache] Не удалось сохранить тайминги: {exc}", flush=True)
+    publish_alignment(job_id, final_dump_path, report_path, report)
+    return final_dump_path, report_path, report
+
+
+def publish_alignment(job_id, final_dump_path, report_path, report):
     jobs[job_id]["timings_file"] = final_dump_path
     jobs[job_id]["alignment_report_file"] = report_path
     jobs[job_id]["alignment_score"] = report.get("score")
     jobs[job_id]["alignment_summary"] = report.get("summary")
-    return final_dump_path, report_path, report
+
+
+def restore_alignment(job_id, identity, timings_output):
+    directory = os.environ.get("KARAOKE_ALIGNMENT_CACHE")
+    if not directory or not timings_output:
+        return False
+    cached = read_cached_alignment(alignment_cache_path(directory, identity), identity)
+    if not cached:
+        return False
+    timings, report = cached
+    report_path = alignment_report_path_for_timings(timings_output)
+    atomic_write_json(timings_output, timings)
+    atomic_write_json(report_path, report)
+    publish_alignment(job_id, timings_output, report_path, report)
+    jobs[job_id].update({"progress": 1.0, "status": "Тайминги восстановлены из кэша.", "done": True})
+    return True
+
 
 # ----------------- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ -----------------
 def split_plain_lyrics_phrases(text):
@@ -644,7 +681,8 @@ def find_phrase_start_in_audio(model, audio_path, target_text, search_start, sea
     return None
 
 
-def measure_lyrics_text_match(model, audio_path, lyrics_text, language='en', status_callback=None):
+def measure_lyrics_text_match(model, audio_path, lyrics_text, language='en', status_callback=None,
+                              model_name=None):
     expected_text = strip_lrc_timestamps(lyrics_text or "")
     expected_words = [w for w in re.split(r'\s+', expected_text) if clean_word(w)]
     if not expected_words:
@@ -653,7 +691,15 @@ def measure_lyrics_text_match(model, audio_path, lyrics_text, language='en', sta
     if status_callback:
         status_callback("Проверка текста: распознаём вокал и сравниваем с выданным текстом...")
 
-    result = model.transcribe(audio_path, language=language, vad=True, vad_threshold=0.05)
+    # This pass compares text only. Word timings come from model.align().
+    # Avoid random retries on instrumental passages and carrying their
+    # hallucinated words into the next window of MLX transcription.
+    use_mlx = model.device == "mlx" if isinstance(model, WhisperRuntime) else model_name == "mlx:small"
+    options = {"temperature": 0.0, "condition_on_previous_text": False} if use_mlx else {}
+    result = model.transcribe(
+        audio_path, language=language, vad=True, vad_threshold=0.05,
+        word_timestamps=False, verbose=None, **options,
+    )
     heard_parts = []
     for segment in getattr(result, 'segments', []) or []:
         text = (getattr(segment, 'text', '') or '').strip()
@@ -954,30 +1000,15 @@ def get_word_widths(words, font):
 loaded_models = {}
 
 def get_whisper_model(model_name, status_callback=None):
-    import stable_whisper
-    import torch
-    if model_name not in loaded_models:
-        requested_device = os.environ.get("KARAOKE_WHISPER_DEVICE", "").strip().lower()
-        device = "cpu"
-        if requested_device in {"cpu", "cuda", "mps"}:
-            device = requested_device
-        elif torch.cuda.is_available():
-            device = "cuda"
-        
-        if status_callback:
-            status_callback(f"Загрузка ИИ-модели Whisper '{model_name}' в память ({device})...")
-        try:
-            loaded_models[model_name] = stable_whisper.load_model(model_name, device=device)
-        except Exception as e:
-            if device != "cpu":
-                if status_callback:
-                    status_callback(f"Откат автоопределения с {device} на cpu: {e}")
-                loaded_models[model_name] = stable_whisper.load_model(model_name, device="cpu")
-            else:
-                raise e
+    runtime = loaded_models.get(model_name)
+    if runtime is None or runtime.model is None:
+        runtime = WhisperRuntime(model_name, status_callback)
+        loaded_models[model_name] = runtime
     elif status_callback:
-        status_callback(f"Использование готовой модели Whisper '{model_name}'...")
-    return loaded_models[model_name]
+        runtime.callback = status_callback
+        runtime.notify(f"Используем Whisper {runtime.size} · {runtime.device.upper()}.")
+    return runtime
+
 
 def audio_duration_seconds(audio_path):
     try:
@@ -1458,6 +1489,61 @@ def _word_probability(word):
     return None
 
 
+def sample_lrc_alignment(model, audio, lines, language):
+    """Verify three distinct groups of line starts, retaining a context line."""
+    from statistics import median
+
+    if len(lines) < 12 or isinstance(audio, (str, bytes)):
+        return None
+    duration = len(audio) / 16000
+    starts = [line["start"] for line in lines]
+    if starts[-1] >= duration or any(b <= a for a, b in zip(starts, starts[1:])):
+        return None
+    offsets = []
+    for index in (0, len(lines) // 2 - 2, len(lines) - 4):
+        group = lines[index:index + 4]
+        left = max(0, group[0]["start"] - 3)
+        right = min(duration, group[-1]["start"] + 8, left + 30)
+        if right - group[-1]["start"] < 3:
+            return None
+        fragment = audio[round(left * 16000):round(right * 16000)]
+        result = model.align(
+            fragment, "\n".join(line["text"] for line in group),
+            language=language, original_split=True, max_word_dur=2.0,
+            nonspeech_skip=3.0, verbose=None,
+        )
+        segments = list(getattr(result, "segments", []) or [])
+        if len(segments) != len(group):
+            return None
+        # The first onset is sensitive to the cut. Only use subsequent lines.
+        local = []
+        for segment, line in zip(segments[1:], group[1:]):
+            words = segment.words or []
+            confident = [w for w in words if (_word_probability(w) or 0) >= 0.45 and w.end > w.start]
+            if len(confident) < max(2, math.ceil(len(words) / 2)):
+                continue
+            delta = left + float(segment.start) - line["start"]
+            if not math.isfinite(delta):
+                return None
+            local.append(delta)
+        if len(local) < 2:
+            return None
+        offsets.extend(local)
+        # Stop as soon as neither the unshifted nor shifted test can pass.
+        worst = max(map(abs, offsets))
+        if worst > 2.35 or (worst > 0.65 and max(offsets) - min(offsets) > 0.70):
+            return None
+
+    shift = median(offsets)
+    if abs(shift) <= 0.30 and max(map(abs, offsets)) <= 0.65:
+        shift = 0.0
+    elif abs(shift) > 2.0 or max(abs(t - shift) for t in offsets) > 0.35:
+        return None
+    if starts[0] + shift < 0 or lines[-1]["end"] + shift > duration:
+        return None
+    return round(shift, 3), len(offsets)
+
+
 def _distribute_words_linear(words, start_time, end_time):
     """Пропорционально раскладывает слова по интервалу [start, end] по длине.
 
@@ -1899,7 +1985,7 @@ def build_karaoke_from_align_result(raw_lines, align_result, redistribute=True):
 
 
 # ----------------- РЕНДЕРИНГ (ФОНОВЫЙ ПОТОК) -----------------
-def generate_karaoke_thread(job_id, audio_path, artist, title, lyrics, model_name, quality='medium', font_family='montserrat', color_active='#000000', color_inactive='#B4B9C3', color_bg='#FFFFFF', audio_delay=0.0, vocal_start=0.0, auto_vocal_start=False, timings_only=False, timings_output=None, plain_lines=False, inactive_opacity=0.65, verify_lrc_with_whisper=True, separate_vocals_for_alignment=False, acoustic_text_verification=True, loudness_target_db=DEFAULT_TARGET_DB, font_scale=1.0):
+def generate_karaoke_thread(job_id, audio_path, artist, title, lyrics, model_name, quality='medium', font_family='montserrat', color_active='#000000', color_inactive='#B4B9C3', color_bg='#FFFFFF', audio_delay=0.0, vocal_start=0.0, auto_vocal_start=False, timings_only=False, timings_output=None, plain_lines=False, inactive_opacity=0.65, verify_lrc_with_whisper=True, separate_vocals_for_alignment=False, acoustic_text_verification=True, loudness_target_db=DEFAULT_TARGET_DB, font_scale=1.0, sample_lrc=False):
     cleanup_align_audio_path = None
     temporary_mp4_path = None
     encoder_diagnostics = None
@@ -1907,8 +1993,10 @@ def generate_karaoke_thread(job_id, audio_path, artist, title, lyrics, model_nam
     try:
         jobs[job_id]["cache_identity"] = alignment_identity(
             audio_path, lyrics, model_name, plain_lines, verify_lrc_with_whisper,
-            separate_vocals_for_alignment, acoustic_text_verification,
+            separate_vocals_for_alignment, acoustic_text_verification, sample_lrc,
         )
+        if timings_only and restore_alignment(job_id, jobs[job_id]["cache_identity"], timings_output):
+            return
         from PIL import Image, ImageDraw, ImageFont
         
         def hex_to_rgba(hex_str, alpha=255):
@@ -1966,7 +2054,9 @@ def generate_karaoke_thread(job_id, audio_path, artist, title, lyrics, model_nam
                 jobs[job_id]["status"] = message
 
             jobs[job_id]["progress"] = 0.1
+            started = time.perf_counter()
             model = get_whisper_model(model_name, update_model_status)
+            print(f"[Whisper] Подготовка модели: {time.perf_counter() - started:.1f} с", flush=True)
             vocal_start = max(0.0, float(vocal_start or 0.0))
             if auto_vocal_start and vocal_start < 0.5:
                 jobs[job_id]["progress"] = 0.16
@@ -2004,29 +2094,18 @@ def generate_karaoke_thread(job_id, audio_path, artist, title, lyrics, model_nam
                     print(f"[LOG] {message}", flush=True)
                     raise RuntimeError(message) from exc
 
-            model = loaded_models[model_name]
             jobs[job_id]["progress"] = 0.2
 
             # Пре-считаем строки и длительность — нужны для решения о чанках
             _align_raw_lines = alignment_lyrics.split('\n')
             _align_non_empty = [l.strip() for l in _align_raw_lines if l.strip()]
-            # Получаем длительность аудио заранее (нужна и для чанков, и для интерполяции)
-            audio_duration = 120.0
-            try:
-                _dur_res = subprocess.run(
-                    ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
-                     '-of', 'default=noprint_wrappers=1:nokey=1', audio_path],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                    **subprocess_no_window_kwargs()
-                )
-                audio_duration = float(_dur_res.stdout.strip())
-            except Exception:
-                pass
+            audio_duration = audio_duration_for_lrc or 120.0
             _use_chunked = False  # Отключаем экспериментальное деление по чанкам
 
             whisper_words = None
             result = None  # WhisperResult от model.align(); нужен для прямого пути
 
+            alignment_audio = align_audio_path
             if _use_chunked:
                 jobs[job_id]["status"] = "Длинный трек: выравниваем по фрагментам (защита от drift Whisper)..."
                 try:
@@ -2053,14 +2132,41 @@ def generate_karaoke_thread(job_id, audio_path, artist, title, lyrics, model_nam
                 # но растягивает отдельные слова по инструментальным паузам (слово
                 # «поёт» пол-минуты под проигрыш), что визуально хуже для караоке.
                 jobs[job_id]["status"] = "Запуск пословного выравнивания ИИ по аудио..."
+                started = time.perf_counter()
+                # Reuse decoded samples across passes for songs. Keep streaming
+                # long recordings and files with unknown duration.
+                if audio_duration_for_lrc and audio_duration_for_lrc <= 600:
+                    from stable_whisper.audio import prep_audio
+                    alignment_audio = prep_audio(align_audio_path, verbose=None)
+                if sample_lrc and timestamped_karaoke and plain_lines and timings_only:
+                    jobs[job_id]["status"] = "Проверка начала, середины и конца LRC…"
+                    try:
+                        sampled = sample_lrc_alignment(model, alignment_audio, timestamped_karaoke, lyrics_language)
+                    except Exception as exc:
+                        print(f"[Whisper] Фрагменты не удалось сверить: {exc}", flush=True)
+                        sampled = None
+                    if sampled is not None:
+                        shift, count = sampled
+                        verified = shift_karaoke_timings(timestamped_karaoke, shift) if shift else timestamped_karaoke
+                        write_timings_and_report(
+                            job_id, verified, timings_output=timings_output,
+                            audio_duration=audio_duration, source="lrc_sampled",
+                        )
+                        jobs[job_id].update({
+                            "progress": 1.0, "done": True,
+                            "status": f"LRC проверен выборочно: {count} строк, сдвиг {shift:+.2f} с.",
+                        })
+                        return
+                    jobs[job_id]["status"] = "Недостаточно совпадений LRC. Синхронизируем всю песню…"
                 result = model.align(
-                    align_audio_path,
+                    alignment_audio,
                     alignment_lyrics,
                     language=lyrics_language,
                     original_split=True,
                     max_word_dur=2.0,
                     nonspeech_skip=3.0,
                 )
+                print(f"[Whisper] Синхронизация: {time.perf_counter() - started:.1f} с", flush=True)
                 whisper_words = []
                 for segment in getattr(result, 'segments', []) or []:
                     for w in getattr(segment, 'words', []) or []:
@@ -2068,14 +2174,18 @@ def generate_karaoke_thread(job_id, audio_path, artist, title, lyrics, model_nam
 
             if acoustic_text_verification and (not plain_lines or verify_lrc_with_whisper):
                 try:
+                    started = time.perf_counter()
                     text_match_report = measure_lyrics_text_match(
                         model,
-                        align_audio_path,
+                        alignment_audio,
                         alignment_lyrics,
                         language=lyrics_language,
+                        model_name=model_name,
                         status_callback=lambda message: jobs[job_id].update({"status": message}),
                     )
+                    print(f"[Whisper] Проверка текста: {time.perf_counter() - started:.1f} с", flush=True)
                 except Exception as exc:
+                    print(f"[Whisper] Проверка текста не выполнена: {exc}", flush=True)
                     text_match_report = {
                         "score": None,
                         "error": str(exc),
@@ -2197,7 +2307,7 @@ def generate_karaoke_thread(job_id, audio_path, artist, title, lyrics, model_nam
                         if refine_stats["matched_words"] < max(1, int(refine_stats["total_words"] * 0.45)):
                             lyrics_karaoke, refine_stats = align_timestamped_lrc_words(
                                 model,
-                                align_audio_path,
+                                alignment_audio,
                                 timestamped_karaoke,
                                 lyrics_language,
                             )
@@ -2237,7 +2347,7 @@ def generate_karaoke_thread(job_id, audio_path, artist, title, lyrics, model_nam
                         if refine_stats["matched_words"] < max(1, int(refine_stats["total_words"] * 0.45)):
                             lyrics_karaoke, refine_stats = align_timestamped_lrc_words(
                                 model,
-                                align_audio_path,
+                                alignment_audio,
                                 timestamped_karaoke,
                                 lyrics_language,
                             )
@@ -2863,6 +2973,7 @@ if __name__ == '__main__':
         parser.add_argument('--title', default='Песня')
         parser.add_argument('--lyrics-file')
         parser.add_argument('--model', default='small')
+        parser.add_argument('--check-hardware', action='store_true')
         parser.add_argument('--quality', default='medium')
         parser.add_argument('--font', default='montserrat')
         parser.add_argument('--font-scale', type=float, default=1.0)
@@ -2882,6 +2993,8 @@ if __name__ == '__main__':
         parser.add_argument('--plain-lines', action='store_true', default=False)
         parser.add_argument('--no-scrolling', action='store_true', dest='plain_lines')
         parser.add_argument('--verify-lrc-with-whisper', action='store_true')
+        parser.add_argument('--sample-lrc', action='store_true')
+        parser.add_argument('--skip-acoustic-text-verification', action='store_true')
         parser.add_argument('--separate-vocals-for-alignment', action='store_true')
         parser.print_help()
         sys.exit(0)
@@ -2921,7 +3034,7 @@ def run_batch_align(queue_path, model_name, quality='medium', font_family='monts
                     color_active='#000000', color_inactive='#B4B9C3', color_bg='#FFFFFF',
                     audio_delay=0.0, plain_lines=False, inactive_opacity=0.65,
                     verify_lrc_with_whisper=False, separate_vocals_for_alignment=False,
-                    skip_acoustic_text_verification=False, stop_after_current_file=None):
+                    skip_acoustic_text_verification=False, stop_after_current_file=None, sample_lrc=False):
     with open(queue_path, 'r', encoding='utf-8') as f:
         queue = json.load(f)
 
@@ -2971,6 +3084,7 @@ def run_batch_align(queue_path, model_name, quality='medium', font_family='monts
                 verify_lrc_with_whisper=verify_lrc_with_whisper,
                 separate_vocals_for_alignment=separate_vocals_for_alignment,
                 acoustic_text_verification=not skip_acoustic_text_verification,
+                sample_lrc=sample_lrc,
             )
             if jobs[job_id].get("error"):
                 raise RuntimeError(jobs[job_id]["error"])
@@ -2995,6 +3109,7 @@ def run_cli_entrypoint():
     parser.add_argument('--title', default='Песня')
     parser.add_argument('--lyrics-file')
     parser.add_argument('--model', default='small')
+    parser.add_argument('--check-hardware', action='store_true')
     parser.add_argument('--quality', default='medium')
     parser.add_argument('--font', default='montserrat')
     parser.add_argument('--font-scale', type=float, default=1.0)
@@ -3016,8 +3131,17 @@ def run_cli_entrypoint():
     parser.add_argument('--verify-lrc-with-whisper', action='store_true')
     parser.add_argument('--separate-vocals-for-alignment', action='store_true')
     parser.add_argument('--skip-acoustic-text-verification', action='store_true')
+    parser.add_argument('--sample-lrc', action='store_true', help='Проверять LRC по трём участкам в режиме строк')
 
     args = parser.parse_args()
+    if args.check_hardware:
+        import torch
+        import stable_whisper
+        messages = []
+        size, device = select_device(args.model, torch, messages.append)
+        print(json.dumps({"model": size, "device": device, "torch": torch.__version__,
+                          "cuda_build": torch.version.cuda, "messages": messages}))
+        return
     if not MIN_TARGET_DB <= args.loudness_target_db <= MAX_TARGET_DB:
         parser.error(f"--loudness-target-db: ожидается {MIN_TARGET_DB}–{MAX_TARGET_DB} дБ")
 
@@ -3038,6 +3162,7 @@ def run_cli_entrypoint():
                 separate_vocals_for_alignment=args.separate_vocals_for_alignment,
                 skip_acoustic_text_verification=args.skip_acoustic_text_verification,
                 stop_after_current_file=args.stop_after_current_file,
+                sample_lrc=args.sample_lrc,
             )
             sys.exit(0)
         except Exception as e:
@@ -3115,6 +3240,8 @@ def run_cli_entrypoint():
             inactive_opacity=args.inactive_opacity,
             verify_lrc_with_whisper=args.verify_lrc_with_whisper,
             separate_vocals_for_alignment=args.separate_vocals_for_alignment,
+            acoustic_text_verification=not args.skip_acoustic_text_verification,
+            sample_lrc=args.sample_lrc,
         )
         if jobs[job_id].get("error"):
             sys.exit(1)
@@ -3129,6 +3256,7 @@ if __name__ == '__main__':
     import sys as _sys
     if '--cli' in _sys.argv:
         run_cli_entrypoint()
+        _sys.exit(0)
 
     if getattr(_sys, "frozen", False):
         print("This bundled worker is intended to be launched by Karaoke Generator with --cli.", file=_sys.stderr)

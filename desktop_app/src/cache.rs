@@ -54,6 +54,7 @@ impl AlignmentIdentity {
         plain_lines: bool,
         verify_lrc: bool,
         separate_vocals: bool,
+        acoustic_text_verification: bool,
     ) -> Result<Self, String> {
         Ok(Self {
             schema: 1,
@@ -64,8 +65,15 @@ impl AlignmentIdentity {
             plain_lines,
             verify_lrc,
             separate_vocals,
-            acoustic_text_verification: true,
+            acoustic_text_verification,
         })
+    }
+
+    pub fn with_lrc_sampling(mut self, enabled: bool) -> Self {
+        if enabled && self.plain_lines && self.verify_lrc {
+            self.algorithm = "alignment-v2-sampled-v1".into();
+        }
+        self
     }
 
     pub fn matches_timings(&self, timings: &Path) -> bool {
@@ -152,6 +160,34 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timing_reuse_requires_matching_verification_and_intact_content() {
+        let dir = std::env::temp_dir().join(format!("karaoke-timing-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let audio = dir.join("song.wav");
+        let timings = dir.join("song.json");
+        std::fs::write(&audio, b"first mix").unwrap();
+        std::fs::write(&timings, b"[]").unwrap();
+        let identity = |verify| {
+            AlignmentIdentity::new(&audio, "hello", "base", true, true, false, verify).unwrap()
+        };
+        let report = serde_json::json!({
+            "cache_identity": identity(false),
+            "timings_sha256": file_sha256(&timings).unwrap(),
+        });
+        std::fs::write(dir.join("song_alignment_report.json"), report.to_string()).unwrap();
+        assert!(identity(false).matches_timings(&timings));
+        assert!(
+            !identity(false)
+                .with_lrc_sampling(true)
+                .matches_timings(&timings)
+        );
+        assert!(!identity(true).matches_timings(&timings));
+        std::fs::write(&timings, b"{}").unwrap();
+        assert!(!identity(false).matches_timings(&timings));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn fingerprints_track_content_not_length() {
         assert_ne!(bytes_sha256(b"song A"), bytes_sha256(b"song B"));

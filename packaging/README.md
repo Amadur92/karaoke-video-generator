@@ -63,6 +63,16 @@ Local `.app` DMG build:
 
 ## Windows
 
+Use x64 Python 3.11, Rust with MSVC build tools, and FFmpeg with ffprobe in PATH. The script installs the CUDA 12.8 builds of torch and torchaudio into its own environment. A GPU is optional on the build host. The script checks the packaged worker before finishing.
+
+To inspect the installed runtime without downloading model weights, run this command inside the portable folder.
+
+```powershell
+.\worker\karaoke_worker.exe --cli --check-hardware --model small
+```
+
+The JSON field `cuda_build` identifies the bundled runtime. The `device` field shows whether the local machine can execute a CUDA operation. A compatible NVIDIA driver is needed for GPU use. The worker can run on CPU without a GPU.
+
 Build on Windows, not cross-compiled from macOS:
 
 ```powershell

@@ -83,7 +83,8 @@ jobs:
           if (Test-Path $zipPath) {
             Remove-Item $zipPath -Force
           }
-          Compress-Archive -Path "packaging\dist\KaraokeGenerator-windows\*" -DestinationPath $zipPath
+          # CUDA runtime libraries can make the archive exceed classic ZIP limits.
+          python -c "import shutil; shutil.make_archive('packaging/dist/KaraokeGenerator-Windows-x64-portable', 'zip', 'packaging/dist/KaraokeGenerator-windows')"
 
       - name: Upload Windows box artifact
         uses: actions/upload-artifact@v7

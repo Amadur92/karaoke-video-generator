@@ -51,8 +51,7 @@ struct WordLayer {
 
 struct LineCache {
     inactive: RgbaImage,
-    active_inactive: RgbaImage,
-    active_plain: RgbaImage,
+    active: RgbaImage,
     words: Vec<WordLayer>,
     width: u32,
     height: u32,
@@ -460,6 +459,7 @@ fn build_line_cache(
     inactive: Rgba<u8>,
     size_scale: f32,
     text_supersample: f32,
+    plain_lines: bool,
 ) -> Vec<LineCache> {
     let render_scale = size_scale * text_supersample;
     let render_font_size = font_size * text_supersample;
@@ -494,9 +494,7 @@ fn build_line_cache(
             let base_line_w = (line_w as f32 / text_supersample).round().max(1.0) as u32;
             let mut inactive_img =
                 ImageBuffer::from_pixel(line_w, render_line_height, Rgba([0, 0, 0, 0]));
-            let mut active_inactive_img =
-                ImageBuffer::from_pixel(line_w, render_line_height, Rgba([0, 0, 0, 0]));
-            let mut active_plain_img =
+            let mut active_line_img =
                 ImageBuffer::from_pixel(line_w, render_line_height, Rgba([0, 0, 0, 0]));
 
             let mut inactive_x =
@@ -514,17 +512,8 @@ fn build_line_cache(
                     &word.word,
                 );
                 draw_text_mut(
-                    &mut active_inactive_img,
-                    inactive,
-                    active_x,
-                    render_y_draw,
-                    PxScale::from(render_font_size),
-                    active_font,
-                    &word.word,
-                );
-                draw_text_mut(
-                    &mut active_plain_img,
-                    active,
+                    &mut active_line_img,
+                    if plain_lines { active } else { inactive },
                     active_x,
                     render_y_draw,
                     PxScale::from(render_font_size),
@@ -532,42 +521,44 @@ fn build_line_cache(
                     &word.word,
                 );
 
-                let word_w = active_widths[idx].ceil() as u32;
-                let mut active_img = ImageBuffer::from_pixel(
-                    word_w + word_pad,
-                    render_line_height,
-                    Rgba([0, 0, 0, 0]),
-                );
-                draw_text_mut(
-                    &mut active_img,
-                    active,
-                    word_active_offset,
-                    render_y_draw,
-                    PxScale::from(render_font_size),
-                    active_font,
-                    &word.word,
-                );
+                if !plain_lines {
+                    let word_w = active_widths[idx].ceil() as u32;
+                    let mut active_img = ImageBuffer::from_pixel(
+                        word_w + word_pad,
+                        render_line_height,
+                        Rgba([0, 0, 0, 0]),
+                    );
+                    draw_text_mut(
+                        &mut active_img,
+                        active,
+                        word_active_offset,
+                        render_y_draw,
+                        PxScale::from(render_font_size),
+                        active_font,
+                        &word.word,
+                    );
 
-                let base_active_w = (active_img.width() as f32 / text_supersample)
-                    .round()
-                    .max(1.0) as u32;
-                let base_active_img = imageops::resize(
-                    &active_img,
-                    base_active_w,
-                    line_height,
-                    imageops::FilterType::Lanczos3,
-                );
-                layers.push(WordLayer {
-                    start: word.start,
-                    end: word.end,
-                    paste_x: ((active_x - word_active_offset) as f32 / text_supersample).round()
-                        as i32,
-                    fill_width: ((word_active_offset.max(0) as f32 + word_w as f32)
-                        / text_supersample)
+                    let base_active_w = (active_img.width() as f32 / text_supersample)
                         .round()
-                        .max(1.0) as u32,
-                    image: base_active_img,
-                });
+                        .max(1.0) as u32;
+                    let base_active_img = imageops::resize(
+                        &active_img,
+                        base_active_w,
+                        line_height,
+                        imageops::FilterType::Lanczos3,
+                    );
+                    layers.push(WordLayer {
+                        start: word.start,
+                        end: word.end,
+                        paste_x: ((active_x - word_active_offset) as f32 / text_supersample).round()
+                            as i32,
+                        fill_width: ((word_active_offset.max(0) as f32 + word_w as f32)
+                            / text_supersample)
+                            .round()
+                            .max(1.0) as u32,
+                        image: base_active_img,
+                    });
+                }
                 inactive_x += (inactive_widths[idx] + inactive_space_w).round() as i32;
                 active_x += (active_widths[idx] + active_space_w).round() as i32;
             }
@@ -578,14 +569,8 @@ fn build_line_cache(
                 line_height,
                 imageops::FilterType::Lanczos3,
             );
-            let base_active_inactive_img = imageops::resize(
-                &active_inactive_img,
-                base_line_w,
-                line_height,
-                imageops::FilterType::Lanczos3,
-            );
-            let base_active_plain_img = imageops::resize(
-                &active_plain_img,
+            let base_active_img = imageops::resize(
+                &active_line_img,
                 base_line_w,
                 line_height,
                 imageops::FilterType::Lanczos3,
@@ -593,8 +578,7 @@ fn build_line_cache(
 
             LineCache {
                 inactive: base_inactive_img,
-                active_inactive: base_active_inactive_img,
-                active_plain: base_active_plain_img,
+                active: base_active_img,
                 words: layers,
                 width: base_line_w,
                 height: line_height,
@@ -1470,18 +1454,12 @@ fn commit_rendered_output(rendered: &Path, destination: &Path) -> Result<(), Str
     crate::cache::replace_file(rendered, destination)
 }
 
-fn render_unvalidated(config: RenderConfig) -> Result<(), String> {
+fn render_unvalidated(config: RenderConfig, duration: f64) -> Result<(), String> {
     let timings = std::fs::read_to_string(&config.timings)
         .map_err(|e| format!("Не удалось прочитать timings: {e}"))?;
     let lines: Vec<KaraokeLine> =
         serde_json::from_str(&timings).map_err(|e| format!("Некорректный JSON timings: {e}"))?;
     validate_timings(&lines)?;
-    let ffprobe = default_ffprobe_path(&config);
-    let duration = match config.preview_duration {
-        Some(duration) => duration,
-        None => audio_duration_seconds(&config.audio, &ffprobe)?,
-    };
-
     let (size_scale, crf, preset) = match config.quality.as_str() {
         "high" => (1.0_f32, "19", "medium"),
         "ultra" => (2.0_f32, "16", "slow"),
@@ -1542,8 +1520,8 @@ fn render_unvalidated(config: RenderConfig) -> Result<(), String> {
     type PreviewCache = std::sync::Mutex<Option<(String, std::sync::Arc<Vec<LineCache>>)>>;
     static PREVIEW_CACHE: std::sync::OnceLock<PreviewCache> = std::sync::OnceLock::new();
     let cache_key = format!(
-        "{}:{:?}:{:?}:{}:{}",
-        timings, config.active, config.inactive, size_scale, config.font_scale
+        "{}:{:?}:{:?}:{}:{}:{}",
+        timings, config.active, config.inactive, size_scale, config.font_scale, config.plain_lines
     );
     let preview_cache = PREVIEW_CACHE.get_or_init(Default::default);
     let cached = if config.preview_duration.is_some() {
@@ -1568,6 +1546,7 @@ fn render_unvalidated(config: RenderConfig) -> Result<(), String> {
             config.inactive,
             size_scale,
             text_supersample,
+            config.plain_lines,
         ));
         if config.preview_duration.is_some() {
             *preview_cache.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -1637,13 +1616,13 @@ fn render_unvalidated(config: RenderConfig) -> Result<(), String> {
             let is_highlight_live = highlight_sample.is_some();
 
             let (target_img, target_variant) = if config.plain_lines {
-                (line_cache.active_plain.clone(), 2_u8)
+                (line_cache.active.clone(), 2_u8)
             } else if is_highlight_live {
-                let mut img = line_cache.active_inactive.clone();
+                let mut img = line_cache.active.clone();
                 paint_line_highlight(&mut img, &line_cache.words, highlight_sample.unwrap());
                 (img, 3_u8)
             } else {
-                (line_cache.active_inactive.clone(), 1_u8)
+                (line_cache.active.clone(), 1_u8)
             };
             let (mut line_img, cache_variant) = if center_strength <= 0.001 {
                 (line_cache.inactive.clone(), 0_u8)
@@ -1821,36 +1800,23 @@ fn render_unvalidated(config: RenderConfig) -> Result<(), String> {
         .stdin
         .take()
         .ok_or_else(|| "Не удалось открыть stdin ffmpeg".to_string())?;
-    let mut last_active_idx = None;
-    let mut cached_frame: Option<RgbaImage> = None;
-
+    let mut cached_frame = None;
     for (frame_idx, &scroll_y) in scrolls.iter().enumerate().take(total_frames) {
-        let display_t = frame_idx as f64 / fps - display_delay;
-        let active_idx = if transitions.is_empty() {
-            0
+        // In line mode the active row matters only when scrolling is disabled.
+        // Word fills can change even while the scroll position stays fixed.
+        let key = if config.scrolling {
+            scroll_y.to_bits()
         } else {
-            active_line(&transitions, display_t)
+            active_line(&transitions, frame_idx as f64 / fps - display_delay) as u32
         };
-
-        let can_use_cache = config.plain_lines && !config.scrolling;
-        let frame = if can_use_cache && last_active_idx == Some(active_idx) {
-            if let Some(ref cached) = cached_frame {
-                cached.clone()
-            } else {
-                let rendered = render_frame(frame_idx, scroll_y);
-                cached_frame = Some(rendered.clone());
-                last_active_idx = Some(active_idx);
-                rendered
+        let frame = match &cached_frame {
+            Some((previous, frame)) if config.plain_lines && *previous == key => frame,
+            _ => {
+                &cached_frame
+                    .insert((key, render_frame(frame_idx, scroll_y)))
+                    .1
             }
-        } else {
-            let rendered = render_frame(frame_idx, scroll_y);
-            if can_use_cache {
-                cached_frame = Some(rendered.clone());
-                last_active_idx = Some(active_idx);
-            }
-            rendered
         };
-
         // Подаём сырые RGBA-байты кадра напрямую в ffmpeg (pix_fmt rgba),
         // минуя конверсию в rgb24.
         if let Err(err) = stdin.write_all(frame.as_raw()) {
@@ -1889,7 +1855,11 @@ fn render_unvalidated(config: RenderConfig) -> Result<(), String> {
 
 fn render(mut config: RenderConfig) -> Result<(), String> {
     if config.debug_frame_time.is_some() {
-        return render_unvalidated(config);
+        let duration = match config.preview_duration {
+            Some(duration) => duration,
+            None => audio_duration_seconds(&config.audio, &default_ffprobe_path(&config))?,
+        };
+        return render_unvalidated(config, duration);
     }
 
     let final_output = config.output.clone();
@@ -1906,7 +1876,7 @@ fn render(mut config: RenderConfig) -> Result<(), String> {
         .transpose()?;
     config.output = temporary_output.clone();
 
-    let result = render_unvalidated(config).and_then(|_| {
+    let result = render_unvalidated(config, expected_duration).and_then(|_| {
         eprintln!("[Rust] Проверка целостности готового MP4...");
         validate_rendered_output(
             &validation_ffmpeg,
@@ -1955,7 +1925,7 @@ pub fn preview_frame(request: PreviewRequest) -> Result<RgbaImage, String> {
         let output = directory.join("frame.png");
         std::fs::write(&timings, request.timings).map_err(|e| e.to_string())?;
         let rgba = |rgb: [u8; 3]| Rgba([rgb[0], rgb[1], rgb[2], 255]);
-        render_unvalidated(RenderConfig {
+        render(RenderConfig {
             timings,
             audio: PathBuf::new(),
             output: directory.join("preview.mp4"),

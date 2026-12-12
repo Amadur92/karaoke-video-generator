@@ -16,6 +16,95 @@ import audio_loudness
 
 
 class RuntimeIntegrityTests(unittest.TestCase):
+    def test_mlx_text_check_disables_sampling_without_changing_cpu_defaults(self):
+        with patch("karaoke_worker.get_whisper_model") as factory:
+            model = factory.return_value
+            model.transcribe.return_value.segments = [SimpleNamespace(text="hello world")]
+            for name in ("small", "mlx:small"):
+                worker.measure_lyrics_text_match(model, "test.wav", "hello world", model_name=name)
+                kwargs = model.transcribe.call_args.kwargs
+                if name == "small":
+                    self.assertNotIn("temperature", kwargs)
+                    self.assertNotIn("condition_on_previous_text", kwargs)
+                else:
+                    self.assertEqual(kwargs["temperature"], 0.0)
+                    self.assertIs(kwargs["condition_on_previous_text"], False)
+
+    def test_persistent_cache_restores_new_session_and_rejects_corruption(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, KARAOKE_ALIGNMENT_CACHE=root):
+            audio = Path(root) / "song.wav"
+            audio.write_bytes(b"song")
+            identity = alignment_identity(audio, "hello", "small", True, True, False)
+            first, second = [str(Path(root) / name / "song.json") for name in ("one", "two")]
+            with patch.object(worker, "jobs", {"a": {"cache_identity": identity}, "b": {}}):
+                worker.write_timings_and_report(
+                    "a", [{"text": "hello", "start": 0, "end": 1, "words": []}], first, 1,
+                )
+                self.assertTrue(worker.restore_alignment("b", identity, second))
+                self.assertEqual(Path(first).read_bytes(), Path(second).read_bytes())
+                self.assertTrue(worker.jobs["b"]["done"])
+                self.assertFalse(worker.restore_alignment("b", dict(identity, model="mlx:small"), second))
+                for opts in ({"sample_lrc": True}, {"acoustic_text_verification": False}):
+                    other = alignment_identity(audio, "hello", "small", True, True, False, **opts)
+                    self.assertFalse(worker.restore_alignment("b", other, second))
+                cache = Path(worker.alignment_cache_path(root, identity))
+                entry = json.loads(cache.read_text())
+                entry["timings"][0]["start"] = 0.5
+                atomic_write_json(cache, entry)
+                self.assertFalse(worker.restore_alignment("b", identity, second))
+                cache.write_text("{")
+                self.assertFalse(worker.restore_alignment("b", identity, second))
+
+    def test_sample_lrc_cache_key_requires_line_mode_and_verification(self):
+        with tempfile.TemporaryDirectory() as root:
+            audio = Path(root) / "song.wav"
+            audio.write_bytes(b"song")
+            for plain, verify in ((False, False), (True, False), (False, True)):
+                args = audio, "lyrics", "mlx:small", plain, verify, False
+                self.assertEqual(alignment_identity(*args), alignment_identity(*args, sample_lrc=True))
+
+    def test_sampled_lrc_requires_agreement_in_all_three_windows(self):
+        lines = [{"start": 4 + i * 3, "end": 6 + i * 3, "text": "test phrase"} for i in range(12)]
+        audio = range(44 * 16000)
+        def sample(shifts):
+            offsets = iter(shifts)
+            def align(*args, **kwargs):
+                shift = next(offsets)
+                words = [SimpleNamespace(start=0, end=1, probability=0.95)] * 2
+                return SimpleNamespace(segments=[
+                    SimpleNamespace(start=3 + i * 3 + shift, words=words) for i in range(4)
+                ])
+            return worker.sample_lrc_alignment(SimpleNamespace(align=align), audio, lines, "en")
+        self.assertEqual(sample([0.1, 0, -0.15]), (0, 9))
+        self.assertEqual(sample([1.0, 1.1, 0.9]), (1, 9))
+        self.assertIsNone(sample([0, 1.5, 0]))
+        self.assertIsNone(sample([3, 3, 3]))
+        self.assertIsNone(worker.sample_lrc_alignment(None, audio, lines[:4], "en"))
+
+    def test_sample_lrc_aborts_early_on_inconsistent_line_starts(self):
+        lines = [{"start": 4 + i * 3, "end": 6 + i * 3, "text": "test phrase"} for i in range(12)]
+        words = [SimpleNamespace(start=0, end=1, probability=0.95)] * 2
+        with patch("karaoke_worker.get_whisper_model") as factory:
+            model = factory.return_value
+            model.align.return_value.segments = [
+                SimpleNamespace(start=start, words=words) for start in (3, 4.45, 9, 12)
+            ]
+            self.assertIsNone(worker.sample_lrc_alignment(model, range(44 * 16000), lines, "en"))
+            model.align.assert_called_once()
+
+    def test_single_job_forwards_acoustic_verification_setting(self):
+        with tempfile.TemporaryDirectory() as root:
+            lyrics = Path(root) / "lyrics.txt"
+            lyrics.write_text("Hello", encoding="utf-8")
+            cli = ["worker", "--cli", "--audio", "song.wav", "--lyrics-file", str(lyrics)]
+            for extra, expected in [([], True), (["--skip-acoustic-text-verification"], False)]:
+                with patch("sys.argv", cli + extra), patch.object(worker, "jobs", {}), \
+                        patch.object(worker, "generate_karaoke_thread") as generate, \
+                        contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as exit:
+                    worker.run_cli_entrypoint()
+                self.assertEqual(exit.exception.code, 0)
+                self.assertIs(generate.call_args.kwargs["acoustic_text_verification"], expected)
+
     def test_encoder_failure_keeps_previous_export_and_reports_stderr(self):
         with tempfile.TemporaryDirectory() as root:
             destination = Path(root) / "out.mp4"

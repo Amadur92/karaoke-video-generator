@@ -100,6 +100,14 @@ Then open the app again.
 8. Preview the MP4 inside the app.
 9. Save a copy somewhere else if needed.
 
+### Faster synchronization
+
+- **Настройки → Ускорение Whisper** defaults to **Авто**. For base, small and medium, the worker tries MLX on Apple Silicon and CUDA on Windows with a compatible NVIDIA GPU. It uses CPU when the accelerator is unavailable. Select **Только CPU** to bypass GPU detection. Existing projects retain their model size, including projects saved as `mlx:small`.
+- The first run of each backend may download model weights. The log shows the selected device when inference starts. Cached timings skip model loading. A failed GPU operation retries once on CPU and the batch continues on CPU.
+- For timestamped lyrics, enable **Только строки без подсветки слов**, **Проверять LRC через Whisper** and **Быстрая проверка LRC по трём фрагментам**. The worker checks line starts at the beginning, middle and end. A consistent offset can shift the whole song. Insufficient or inconsistent evidence triggers full alignment. Sampling may miss a local error elsewhere and skips the full transcription check on success.
+- For a complete text check, leave sampling and **Пропустить повторную сверку текста** off.
+- Exports using the Rust renderer reuse timings across launches when the audio content, lyrics, model and alignment options match. Color and font changes only require rendering. The cache contains lyrics and timing reports under `alignment-cache` in the application data directory. **Пересчитывать тайминги пакета** bypasses reuse for batch jobs.
+
 ## Development
 
 Requirements for local development:

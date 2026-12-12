@@ -167,7 +167,9 @@ pub fn run(config: Config, tx: Sender<ProgressUpdate>, ctx: egui::Context) {
                 config.settings.plain_lines,
                 config.settings.verify_lrc_with_whisper,
                 config.settings.separate_vocals_for_word_level && !config.settings.plain_lines,
-            )?;
+                !config.settings.skip_acoustic_text_verification,
+            )?
+            .with_lrc_sampling(config.settings.sample_lrc);
             let timings = batch_timings_path_for_item(item);
             let current =
                 !config.settings.batch_overwrite_timings && identity.matches_timings(&timings);
@@ -288,6 +290,18 @@ pub fn run(config: Config, tx: Sender<ProgressUpdate>, ctx: egui::Context) {
         }
         if settings.verify_lrc_with_whisper {
             command.arg("--verify-lrc-with-whisper");
+        }
+        if settings.sample_lrc && settings.verify_lrc_with_whisper && settings.plain_lines {
+            command.arg("--sample-lrc");
+        }
+        if !settings.batch_overwrite_timings {
+            command.env(
+                "KARAOKE_ALIGNMENT_CACHE",
+                paths::app_data_dir().join("alignment-cache"),
+            );
+        }
+        if settings.skip_acoustic_text_verification {
+            command.arg("--skip-acoustic-text-verification");
         }
         if settings.separate_vocals_for_word_level && !settings.plain_lines {
             command.arg("--separate-vocals-for-alignment");

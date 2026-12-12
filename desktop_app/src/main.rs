@@ -438,6 +438,7 @@ fn batch_output_path(item: &BatchItem, plain_lines: bool) -> PathBuf {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 struct AppSettings {
+    #[serde(deserialize_with = "read_whisper_model")]
     model: String,
     quality: String,
     font: String,
@@ -456,8 +457,19 @@ struct AppSettings {
     lyrics: String,
     plain_lines: bool,
     verify_lrc_with_whisper: bool,
+    skip_acoustic_text_verification: bool,
+    sample_lrc: bool,
     separate_vocals_for_word_level: bool,
     batch_overwrite_timings: bool,
+}
+
+// Old Apple-only projects should use the local accelerator on any host.
+fn read_whisper_model<'de, D: serde::Deserializer<'de>>(source: D) -> Result<String, D::Error> {
+    let value = String::deserialize(source)?;
+    Ok(match value.as_str() {
+        "mlx:small" => "small".into(),
+        _ => value,
+    })
 }
 
 impl Default for AppSettings {
@@ -481,6 +493,8 @@ impl Default for AppSettings {
             lyrics: String::new(),
             plain_lines: false,
             verify_lrc_with_whisper: true,
+            skip_acoustic_text_verification: false,
+            sample_lrc: false,
             separate_vocals_for_word_level: false,
             batch_overwrite_timings: false,
         }
@@ -1254,6 +1268,7 @@ struct KaraokeApp {
     is_generating: bool,
     progress: f32,
     status_text: String,
+    generation_error: Option<String>,
     log_output: String,
 
     // Канал получения прогресса из фонового потока
@@ -1285,6 +1300,8 @@ struct KaraokeApp {
     video_started_ms: i64,
     plain_lines: bool,
     verify_lrc_with_whisper: bool,
+    skip_acoustic_text_verification: bool,
+    sample_lrc: bool,
     separate_vocals_for_word_level: bool,
     batch_overwrite_timings: bool,
     batch_root: Option<PathBuf>,
@@ -1468,6 +1485,7 @@ impl KaraokeApp {
             is_generating: false,
             progress: 0.0,
             status_text: "Готов к работе".to_string(),
+            generation_error: None,
             log_output: String::new(),
             rx: None,
             audio_rx: None,
@@ -1495,6 +1513,8 @@ impl KaraokeApp {
             video_started_ms: 0,
             plain_lines: settings.plain_lines,
             verify_lrc_with_whisper: settings.verify_lrc_with_whisper,
+            skip_acoustic_text_verification: settings.skip_acoustic_text_verification,
+            sample_lrc: settings.sample_lrc,
             separate_vocals_for_word_level: settings.separate_vocals_for_word_level,
             batch_overwrite_timings: settings.batch_overwrite_timings,
             batch_root: restored_project.as_ref().and_then(|p| p.root.clone()),
@@ -1577,6 +1597,8 @@ impl KaraokeApp {
             lyrics: self.lyrics.clone(),
             plain_lines: self.plain_lines,
             verify_lrc_with_whisper: self.verify_lrc_with_whisper,
+            skip_acoustic_text_verification: self.skip_acoustic_text_verification,
+            sample_lrc: self.sample_lrc,
             separate_vocals_for_word_level: self.separate_vocals_for_word_level,
             batch_overwrite_timings: self.batch_overwrite_timings,
         }
@@ -1635,6 +1657,8 @@ impl KaraokeApp {
                     .clamp(audio_loudness::MIN_TARGET_DB, audio_loudness::MAX_TARGET_DB);
                 self.plain_lines = s.plain_lines;
                 self.verify_lrc_with_whisper = s.verify_lrc_with_whisper;
+                self.skip_acoustic_text_verification = s.skip_acoustic_text_verification;
+                self.sample_lrc = s.sample_lrc;
                 self.separate_vocals_for_word_level = s.separate_vocals_for_word_level;
                 self.batch_overwrite_timings = s.batch_overwrite_timings;
                 self.batch_status_text =
@@ -3446,6 +3470,7 @@ impl KaraokeApp {
         self.is_generating = true;
         self.progress = 0.0;
         self.status_text = "Запуск CLI-генерации...".to_string();
+        self.generation_error = None;
         if self.batch_running {
             self.log_output
                 .push_str("🚀 Инициализация фонового процесса...\n");
@@ -3472,6 +3497,8 @@ impl KaraokeApp {
         let fade_out_ms = self.fade_out_ms;
         let plain_lines = self.plain_lines;
         let verify_lrc_with_whisper = self.verify_lrc_with_whisper;
+        let skip_acoustic_text_verification = self.skip_acoustic_text_verification;
+        let sample_lrc = self.sample_lrc;
         let separate_vocals_for_word_level = self.separate_vocals_for_word_level;
         let trim_bounds = self.clamped_trim_bounds();
         let temp = paths::temp_dir();
@@ -3527,7 +3554,6 @@ impl KaraokeApp {
             let _ = std::fs::create_dir_all(&output_dir);
             let output_mp4_path = output_dir.join(&clean_filename);
             let timings_output_path = temp.join("karaoke_timings_final.json");
-            let _ = std::fs::remove_file(&timings_output_path);
 
             let render_mode = renderer_path_for_log
                 .as_ref()
@@ -3659,87 +3685,141 @@ impl KaraokeApp {
             if verify_lrc_with_whisper {
                 cmd.arg("--verify-lrc-with-whisper");
             }
+            if sample_lrc && verify_lrc_with_whisper && plain_lines {
+                cmd.arg("--sample-lrc");
+            }
+            if skip_acoustic_text_verification {
+                cmd.arg("--skip-acoustic-text-verification");
+            }
             if separate_vocals_for_word_level && !plain_lines {
                 cmd.arg("--separate-vocals-for-alignment");
             }
 
             if use_rust_renderer {
-                cmd.arg("--timings-only")
-                    .arg("--timings-output")
-                    .arg(timings_output_path.to_string_lossy().as_ref());
+                cmd.env(
+                    "KARAOKE_ALIGNMENT_CACHE",
+                    paths::app_data_dir().join("alignment-cache"),
+                )
+                .arg("--timings-only")
+                .arg("--timings-output")
+                .arg(timings_output_path.to_string_lossy().as_ref());
             }
 
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    paths::debug_log(format!("[karaoke-ui] worker spawn failed: {e}"));
-                    let _ = tx.send(ProgressUpdate::Error(format!(
-                        "Ошибка запуска worker: {}",
-                        e
-                    )));
-                    ctx.request_repaint();
-                    return;
+            let can_reuse = use_rust_renderer
+                && desktop_app::cache::AlignmentIdentity::new(
+                    Path::new(&worker_audio_path),
+                    &lyrics,
+                    &model,
+                    plain_lines,
+                    verify_lrc_with_whisper,
+                    separate_vocals_for_word_level && !plain_lines,
+                    !skip_acoustic_text_verification,
+                )
+                .is_ok_and(|identity| {
+                    identity
+                        .with_lrc_sampling(sample_lrc)
+                        .matches_timings(&timings_output_path)
+                });
+
+            let started = Instant::now();
+            let mut success = if can_reuse {
+                let report = alignment_report_path_for_timings(&timings_output_path);
+                let quality = read_alignment_quality_from_report(&report);
+                let _ = tx.send(ProgressUpdate::Progress(CLIProgress {
+                    progress: 0.55,
+                    status: "Используем сохранённые тайминги.".into(),
+                    done: false,
+                    error: None,
+                    file: None,
+                    batch_align_index: None,
+                    alignment_report_file: Some(report.to_string_lossy().into_owned()),
+                    alignment_score: quality.as_ref().and_then(|q| q.score),
+                    alignment_summary: quality.map(|q| q.summary),
+                }));
+                let _ = tx.send(ProgressUpdate::RawLog(
+                    "Повторный экспорт с готовыми таймингами.".into(),
+                ));
+                true
+            } else {
+                if use_rust_renderer {
+                    let _ = std::fs::remove_file(&timings_output_path);
                 }
-            };
-
-            // Считываем stderr параллельно в отдельном потоке (во избежание взаимной блокировки буферов)
-            let tx_err = tx.clone();
-            let ctx_err = ctx.clone();
-            let stderr_handle = child.stderr.take().map(|stderr| {
-                std::thread::spawn(move || {
-                    use std::io::{BufRead, BufReader};
-                    let reader = BufReader::new(stderr);
-                    for line_str in reader.lines().map_while(Result::ok) {
-                        let trimmed = line_str.trim();
-                        if !trimmed.is_empty() && !ffmpeg::is_ffmpeg_noise(trimmed) {
-                            let _ =
-                                tx_err.send(ProgressUpdate::RawLog(format!("[LOG] {}", trimmed)));
-                            ctx_err.request_repaint();
-                        }
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        paths::debug_log(format!("[karaoke-ui] worker spawn failed: {e}"));
+                        let _ = tx.send(ProgressUpdate::Error(format!(
+                            "Ошибка запуска worker: {}",
+                            e
+                        )));
+                        ctx.request_repaint();
+                        return;
                     }
-                })
-            });
+                };
 
-            // Потоковое чтение stdout (вывод прогресса в JSON)
-            if let Some(stdout) = child.stdout.take() {
-                use std::io::{BufRead, BufReader};
-                let reader = BufReader::new(stdout);
-                let exports_str = output_dir.to_string_lossy().to_string();
-                for line_str in reader.lines().map_while(Result::ok) {
-                    let trimmed = line_str.trim();
-                    if trimmed.starts_with('{')
-                        && trimmed.ends_with('}')
-                        && let Ok(mut update) = serde_json::from_str::<CLIProgress>(trimmed)
-                    {
-                        if use_rust_renderer {
-                            update.progress = (update.progress * 0.55).clamp(0.0, 0.55);
-                        }
-                        // Конвертируем относительное имя файла в полный путь
-                        if let Some(ref filename) = update.file {
-                            if Path::new(filename).is_absolute() {
-                                update.file = Some(filename.clone());
-                            } else {
-                                let full = format!("{}/{}", exports_str, filename);
-                                update.file = Some(full);
+                // Считываем stderr параллельно в отдельном потоке (во избежание взаимной блокировки буферов)
+                let tx_err = tx.clone();
+                let ctx_err = ctx.clone();
+                let stderr_handle = child.stderr.take().map(|stderr| {
+                    std::thread::spawn(move || {
+                        use std::io::{BufRead, BufReader};
+                        let reader = BufReader::new(stderr);
+                        for line_str in reader.lines().map_while(Result::ok) {
+                            let trimmed = line_str.trim();
+                            if !trimmed.is_empty() && !ffmpeg::is_ffmpeg_noise(trimmed) {
+                                let _ = tx_err
+                                    .send(ProgressUpdate::RawLog(format!("[LOG] {}", trimmed)));
+                                ctx_err.request_repaint();
                             }
                         }
-                        let _ = tx.send(ProgressUpdate::Progress(update));
-                        ctx.request_repaint();
-                        continue;
-                    }
-                    if !trimmed.is_empty() {
-                        let _ = tx.send(ProgressUpdate::RawLog(trimmed.to_string()));
-                        ctx.request_repaint();
+                    })
+                });
+
+                // Потоковое чтение stdout (вывод прогресса в JSON)
+                if let Some(stdout) = child.stdout.take() {
+                    use std::io::{BufRead, BufReader};
+                    let reader = BufReader::new(stdout);
+                    let exports_str = output_dir.to_string_lossy().to_string();
+                    for line_str in reader.lines().map_while(Result::ok) {
+                        let trimmed = line_str.trim();
+                        if trimmed.starts_with('{')
+                            && trimmed.ends_with('}')
+                            && let Ok(mut update) = serde_json::from_str::<CLIProgress>(trimmed)
+                        {
+                            if use_rust_renderer {
+                                update.progress = (update.progress * 0.55).clamp(0.0, 0.55);
+                            }
+                            // Конвертируем относительное имя файла в полный путь
+                            if let Some(ref filename) = update.file {
+                                if Path::new(filename).is_absolute() {
+                                    update.file = Some(filename.clone());
+                                } else {
+                                    let full = format!("{}/{}", exports_str, filename);
+                                    update.file = Some(full);
+                                }
+                            }
+                            let _ = tx.send(ProgressUpdate::Progress(update));
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        if !trimmed.is_empty() {
+                            let _ = tx.send(ProgressUpdate::RawLog(trimmed.to_string()));
+                            ctx.request_repaint();
+                        }
                     }
                 }
-            }
 
-            if let Some(handle) = stderr_handle {
-                let _ = handle.join();
-            }
+                if let Some(handle) = stderr_handle {
+                    let _ = handle.join();
+                }
 
-            let status = child.wait();
-            let mut success = status.map(|s| s.success()).unwrap_or(false);
+                let status = child.wait();
+                status.is_ok_and(|s| s.success())
+            };
+            let _ = tx.send(ProgressUpdate::RawLog(format!(
+                "Подготовка таймингов заняла {:.1} с",
+                started.elapsed().as_secs_f64()
+            )));
             paths::debug_log(format!("[karaoke-ui] worker finished success={success}"));
 
             if success && let Some(renderer_path) = rust_renderer_path {
@@ -3821,6 +3901,7 @@ impl KaraokeApp {
                     render_cmd.arg("--plain-lines");
                 }
 
+                let render_started = Instant::now();
                 match render_cmd.spawn() {
                     Ok(mut render_child) => {
                         let mut render_error_tail: std::collections::VecDeque<String> =
@@ -3928,6 +4009,10 @@ impl KaraokeApp {
                         ctx.request_repaint();
                     }
                 }
+                let _ = tx.send(ProgressUpdate::RawLog(format!(
+                    "Рендер и проверка видео заняли {:.1} с",
+                    render_started.elapsed().as_secs_f64()
+                )));
             }
 
             let _ = std::fs::remove_file(temp.join("temp_lyrics.txt"));
@@ -4116,6 +4201,7 @@ impl eframe::App for KaraokeApp {
                     }
                     if let Some(err) = &prog.error {
                         paths::debug_log(format!("[karaoke-ui] Progress error: {}", err));
+                        self.generation_error = Some(err.clone());
                         self.log_output
                             .push_str(&format!("❌ Ошибка ИИ: {}\n", err));
                     }
@@ -4193,7 +4279,9 @@ impl eframe::App for KaraokeApp {
                         continue;
                     }
                     self.is_generating = false;
-                    self.status_text = "Ошибка".to_string();
+                    self.generation_error = Some(err.clone());
+                    self.status_text = format!("Ошибка: {}", err.lines().next().unwrap_or(&err));
+                    self.ui_logs_open = true;
                     self.log_output.push_str(&format!("❌ Ошибка: {}\n", err));
                 }
                 ProgressUpdate::VideoTrimmed(path) => {
@@ -4230,12 +4318,18 @@ impl eframe::App for KaraokeApp {
                     self.is_generating = false;
                     if success {
                         self.progress = 1.0;
+                        self.generation_error = None;
                         self.status_text = "Генерация успешно завершена!".to_string();
                         self.log_output.push_str("✅ Процесс успешно завершен.\n");
                     } else {
-                        self.status_text = "Завершено с ошибкой".to_string();
+                        let error = self.generation_error.as_deref().unwrap_or(
+                            "Причина не передана генератором. Подробности — в журнале обработки.",
+                        );
+                        self.status_text =
+                            format!("Ошибка: {}", error.lines().next().unwrap_or(error));
+                        self.ui_logs_open = true;
                         self.log_output
-                            .push_str("❌ Процесс завершился с кодом ошибки.\n");
+                            .push_str(&format!("❌ Процесс завершился с ошибкой: {error}\n"));
                     }
                 }
                 ProgressUpdate::BatchFinished => {
@@ -5619,6 +5713,22 @@ mod app_tests {
         assert_eq!(clamp_trim_window(9000, 6000, 10000), (5000, 6000));
         assert_eq!(clamp_trim_window(2500, 6000, 10000), (2500, 6000));
         assert_eq!(clamp_trim_window(100, 250, 250), (0, 250));
+    }
+
+    #[test]
+    fn whisper_selection_is_portable() {
+        for (stored, expected) in [
+            ("mlx:small", "small"),
+            ("small", "small"),
+            ("cpu:medium", "cpu:medium"),
+        ] {
+            let settings: AppSettings =
+                serde_json::from_value(serde_json::json!({"model": stored})).unwrap();
+            assert_eq!(settings.model, expected);
+            let restored: AppSettings =
+                serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+            assert_eq!(restored.model, expected);
+        }
     }
 
     #[test]

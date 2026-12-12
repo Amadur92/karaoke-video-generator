@@ -13,6 +13,11 @@ python3 -m venv "$VENV_DIR"
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
 
+mlx_args=()
+if "$VENV_DIR/bin/python" -c 'import platform, sys; sys.exit(platform.machine() != "arm64")'; then
+  mlx_args=(--collect-all mlx --collect-all mlx_whisper --copy-metadata mlx-whisper)
+fi
+
 "$VENV_DIR/bin/pyinstaller" \
   --noconfirm \
   --clean \
@@ -22,6 +27,7 @@ mkdir -p "$OUT_DIR"
   --workpath "$OUT_DIR/build" \
   --specpath "$OUT_DIR" \
   --collect-all numpy \
+  ${mlx_args[@]+"${mlx_args[@]}"} \
   --collect-data whisper \
   --add-data "$ROOT_DIR/desktop_app/assets/Montserrat-Regular.ttf:." \
   --add-data "$ROOT_DIR/desktop_app/assets/Montserrat-Bold.ttf:." \

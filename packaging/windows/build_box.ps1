@@ -19,7 +19,15 @@ $Py = Join-Path $Venv "Scripts\python.exe"
 $PyInstaller = Join-Path $Venv "Scripts\pyinstaller.exe"
 
 & $Py -m pip install --upgrade pip wheel "setuptools<82"
+if ($LASTEXITCODE -ne 0) { throw "Could not prepare the packaging environment." }
+# Install CUDA wheels even on a build runner with no NVIDIA hardware.
+# The runtime also supports CPU inference on machines without a driver.
+& $Py -m pip install --no-cache-dir "torch==2.8.0+cu128" "torchaudio==2.8.0+cu128" --index-url https://download.pytorch.org/whl/cu128
+if ($LASTEXITCODE -ne 0) { throw "Installing CUDA-enabled PyTorch failed." }
 & $Py -m pip install -r (Join-Path $WorkerDir "requirements.txt")
+if ($LASTEXITCODE -ne 0) { throw "Installing the worker dependencies failed." }
+& $Py -c "import torch, torchaudio; assert torch.version.cuda == '12.8', torch.__version__"
+if ($LASTEXITCODE -ne 0) { throw "Expected PyTorch built for CUDA 12.8." }
 
 if (Test-Path $BuildDir) {
     Remove-Item $BuildDir -Recurse -Force
@@ -35,11 +43,13 @@ New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
     --workpath (Join-Path $BuildDir "build") `
     --specpath $BuildDir `
     --collect-all numpy `
+    --collect-binaries torch `
     --collect-data whisper `
     --add-data "$Root\desktop_app\assets\Montserrat-Regular.ttf;." `
     --add-data "$Root\desktop_app\assets\Montserrat-Bold.ttf;." `
     --add-data "$Root\desktop_app\assets\Montserrat-Black.ttf;." `
     (Join-Path $WorkerDir "karaoke_worker.py")
+if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed to build the worker." }
 
 Push-Location (Join-Path $Root "desktop_app")
 $metadata = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
@@ -96,6 +106,15 @@ if ($FfmpegDir -eq "") {
     Copy-Item (Join-Path $FfmpegDir "ffprobe.exe") (Join-Path $BoxDir "bin\ffprobe.exe")
 }
 
+$WorkerExe = Join-Path $BoxDir "worker\karaoke_worker.exe"
+$Probe = & $WorkerExe --cli --check-hardware --model small
+if ($LASTEXITCODE -ne 0) { throw "Packaged Whisper hardware check failed." }
+$Hardware = ($Probe | Select-Object -Last 1) | ConvertFrom-Json
+if ($Hardware.cuda_build -ne "12.8" -or $Hardware.device -notin @("cuda", "cpu")) {
+    throw "Unexpected packaged Whisper runtime: $Probe"
+}
+Write-Host "Packaged PyTorch $($Hardware.torch), selected device: $($Hardware.device)"
+
 @"
 Karaoke Generator
 
@@ -104,6 +123,8 @@ Run:
 
 The first generation can take longer because the selected Whisper model is
 downloaded into your user cache.
+Whisper automatically uses NVIDIA CUDA when supported. If it is unavailable,
+the same model runs on the CPU. CPU-only mode is available in Settings.
 "@ | Set-Content -Encoding UTF8 (Join-Path $BoxDir "README.txt")
 
 Write-Host "Box created: $BoxDir"

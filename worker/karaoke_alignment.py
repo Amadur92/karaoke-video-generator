@@ -244,6 +244,8 @@ def evaluate_alignment_quality(karaoke, audio_duration=None, source=None, text_m
         "verification": (
             "acoustic_text_match"
             if text_match is not None
+            else "sampled_line_starts"
+            if source == "lrc_sampled"
             else "structural_only"
             if source == "lrc"
             else "forced_alignment"
