@@ -1,110 +1,102 @@
 name: Publish verified desktop artifacts
-
 on:
   workflow_dispatch:
-    inputs:
-      release_tag:
-        description: Existing release tag
-        required: true
-      build_run:
-        description: Build run with successful quality, Windows and Apple Silicon jobs
-        required: true
-      intel_run:
-        description: Build run with a successful Intel job and matching application code
-        required: true
 
+permissions:
+  actions: read
+  contents: write
+
+concurrency: publish-karaoke-v0.5.25
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      actions: read
-      contents: write
+    timeout-minutes: 35
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+      SOURCE: 873b68cdee7f7030efda71b9876a6aef96f0612c
+      RUN: '49017688593'
+      RELEASE: '480260689'
+      TAG: v0.5.25
     steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ inputs.release_tag }}
-          fetch-depth: 0
-
-      - name: Verify builds and application source
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          BUILD_RUN: ${{ inputs.build_run }}
-          INTEL_RUN: ${{ inputs.intel_run }}
+      - name: Verify source, job results and artifact digests
         run: |
           python3 - <<'PY'
-          import json
-          import os
-          import subprocess
-
+          import hashlib, json, os, pathlib, shutil, subprocess, zipfile
+          env = os.environ
+          repo = 'repos/' + env['GH_REPO']
           def api(path):
-              return json.loads(subprocess.check_output(["gh", "api", f"repos/{os.environ['GH_REPO']}/{path}"]))
-
-          def verify(run_id, required_jobs):
-              run = api(f"actions/runs/{run_id}")
-              jobs = api(f"actions/runs/{run_id}/jobs?per_page=100")["jobs"]
-              for name in required_jobs:
-                  if not any(job["name"] == name and job["conclusion"] == "success" for job in jobs):
-                      raise SystemExit(f"Required build/check did not pass: {name}")
-              return run["head_sha"]
-
-          build_sha = verify(os.environ["BUILD_RUN"], [
-              "Tests and rendering checks / quality",
-              "Build Windows portable box",
-              "Build macOS portable box (Apple Silicon arm64)",
-          ])
-          intel_sha = verify(os.environ["INTEL_RUN"], ["Build macOS portable box (Intel x64)"])
-          tag_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-          if build_sha != tag_sha:
-              raise SystemExit("Release tag does not match the verified build")
-          # Only the console encoding of the smoke script may differ. Every
-          # application, worker, asset and packaging file must match the tag.
-          subprocess.run([
-              "git", "diff", "--exit-code", intel_sha, tag_sha, "--",
-              ".", ":(exclude)scripts/render_smoke.py",
-          ], check=True)
-          print(f"Verified release source {tag_sha}; Intel application source matches")
+              return json.loads(subprocess.check_output(['gh','api',repo+'/'+path]))
+          release = api('releases/'+env['RELEASE'])
+          assert release['draft'] and release['tag_name']==env['TAG'] and release['target_commitish']==env['SOURCE']
+          root = 'actions/runs/'+env['RUN']
+          run = api(root)
+          assert run['conclusion']=='success' and run['head_sha']==env['SOURCE']
+          successful = {job['name'] for job in api(root+'/jobs')['jobs'] if job['conclusion']=='success'}
+          assert {'Tests and rendering checks / quality','Build Windows portable box','Build macOS portable box (Apple Silicon arm64)','Build macOS portable box (Intel x64)'} <= successful
+          out = pathlib.Path('assets')
+          out.mkdir()
+          artifacts = api(root+'/artifacts')['artifacts']
+          expected = {'KaraokeGenerator-macOS-'+arch+suffix for arch in ('Intel-x64','AppleSilicon-arm64') for suffix in ('-app.dmg','-portable')}
+          expected.add('KaraokeGenerator-Windows-x64-portable')
+          assert len(artifacts)==5 and {a['name'] for a in artifacts}==expected
+          for a in artifacts:
+              assert not a['expired'] and a['workflow_run']['head_sha']==env['SOURCE']
+              print('Verifying',a['name'],flush=True)
+              path = pathlib.Path('artifact.zip')
+              with path.open('wb') as f:
+                  subprocess.run(['gh','api',repo+'/actions/artifacts/'+str(a['id'])+'/zip'],stdout=f,check=True)
+              with path.open('rb') as f:
+                  assert path.stat().st_size==a['size_in_bytes'] and 'sha256:'+hashlib.file_digest(f,'sha256').hexdigest()==a['digest']
+              name = a['name']
+              if name.endswith('portable'):
+                  name += '.zip' if 'Windows' in name else '.tar.gz'
+              with zipfile.ZipFile(path) as archive:
+                  assert archive.namelist()==[name], archive.namelist()
+                  with archive.open(name) as src, (out/name).open('wb') as dst:
+                      shutil.copyfileobj(src,dst,2**20)
+              path.unlink()
           PY
-
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.build_run }}
-          pattern: KaraokeGenerator-Windows-x64-portable
-          path: artifacts
-          merge-multiple: true
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.build_run }}
-          pattern: KaraokeGenerator-macOS-AppleSilicon-*
-          path: artifacts
-          merge-multiple: true
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.intel_run }}
-          pattern: KaraokeGenerator-macOS-Intel-*
-          path: artifacts
-          merge-multiple: true
-
-      - name: Verify all release files are present
+      - name: Split Windows ZIP and verify the complete archive
         run: |
-          for file in \
-            KaraokeGenerator-Windows-x64-portable.zip \
-            KaraokeGenerator-macOS-AppleSilicon-arm64-portable.tar.gz \
-            KaraokeGenerator-macOS-AppleSilicon-arm64-app.dmg \
-            KaraokeGenerator-macOS-Intel-x64-portable.tar.gz \
-            KaraokeGenerator-macOS-Intel-x64-app.dmg; do
-            test -s "artifacts/$file"
-          done
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.release_tag }}
-          files: artifacts/*
-          fail_on_unmatched_files: true
-          draft: false
-          prerelease: false
+          set -euo pipefail
+          cd assets
+          win=KaraokeGenerator-Windows-x64-portable.zip
+          split -b 1600M --numeric-suffixes=1 -a 3 "$win" "$win."
+          cat "$win.001" "$win.002" | cmp - "$win"
+          rm "$win"
+          if command -v 7zz >/dev/null; then seven=7zz; else seven=7z; fi
+          "$seven" t "$win.001"
+          for f in *.tar.gz; do tar -tzf "$f" >/dev/null; done
+          sha256sum KaraokeGenerator-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Upload to the draft, verify every uploaded file and publish
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess, time
+          env = os.environ
+          endpoint = 'repos/'+env['GH_REPO']+'/releases/'+env['RELEASE']
+          def draft():
+              meta = json.loads(subprocess.check_output(['gh','api',endpoint]))
+              assert meta['draft'] and meta['tag_name']==env['TAG'] and meta['target_commitish']==env['SOURCE']
+              return {a['name']:(a['size'],a['digest'],a['state']) for a in meta['assets']}
+          files = sorted(pathlib.Path('assets').iterdir())
+          assert len(files)==7
+          expected = {}
+          for path in files:
+              assert 0 < path.stat().st_size < 2**31
+              with path.open('rb') as f:
+                  expected[path.name] = (path.stat().st_size,'sha256:'+hashlib.file_digest(f,'sha256').hexdigest(),'uploaded')
+          for path in files:
+              print('Uploading',path.name,flush=True)
+              for attempt in range(3):
+                  current = draft()
+                  if path.name in current:
+                      assert current[path.name] == expected[path.name]
+                      break
+                  result = subprocess.run(['gh','release','upload',env['TAG'],str(path),'--repo',env['GH_REPO']])
+                  if not result.returncode: break
+                  time.sleep(5)
+          assert draft()==expected, 'Release assets do not match the verified files'
+          subprocess.run(['gh','api','--method','PATCH',endpoint,'-F','draft=false','-F','prerelease=false','-f','make_latest=true','--jq','.html_url'],check=True)
+          PY
